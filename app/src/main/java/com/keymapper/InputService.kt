@@ -29,7 +29,9 @@ class InputService : AccessibilityService() {
 
     companion object {
         var inst: InputService? = null
+        @Volatile var cancels = 0
         const val TICK = 40L
+        const val MIN_HOLD = 70L
     }
 
     private class Ptr {
@@ -37,10 +39,13 @@ class InputService : AccessibilityService() {
         var x = 0f; var y = 0f
         var tx = 0f; var ty = 0f
         var want = false
+        var needTap = false
+        var holdUntil = 0L
     }
 
     private val h = Handler(Looper.getMainLooper())
     private val ptrs = HashMap<String, Ptr>()
+    private val lastIds = ArrayList<String>()
     private val held = HashSet<Int>()
     private var on = true
     private var busy = false
@@ -77,6 +82,7 @@ class InputService : AccessibilityService() {
         val down = e.action == KeyEvent.ACTION_DOWN
         if (down && e.repeatCount == 0) {
             if (c == KeyEvent.KEYCODE_F8) { setOn(!on); return true }
+            if (c == KeyEvent.KEYCODE_F7) { releaseAll(); return true }
             if (c == KeyEvent.KEYCODE_F9) {
                 if (editView == null) openEditor() else closeEditor(true)
                 return true
@@ -91,6 +97,19 @@ class InputService : AccessibilityService() {
         if (down) held.add(c) else if (e.action == KeyEvent.ACTION_UP) held.remove(c)
         kick()
         return true
+    }
+
+    private fun releaseAll() {
+        held.clear()
+        lmb = false; rmb = false
+        camDx = 0f; camDy = 0f
+        for ((id, p) in ptrs) {
+            p.want = false
+            p.holdUntil = 0L
+            if (p.stroke != null && (id == "joy" || id == "cam")) p.needTap = true
+        }
+        kick()
+        Toast.makeText(this, "Сброс", Toast.LENGTH_SHORT).show()
     }
 
     private fun setOn(v: Boolean) {
@@ -171,14 +190,22 @@ class InputService : AccessibilityService() {
 
     private fun kick() { if (!busy) h.post { tick() } }
 
+    private fun onBroken() {
+        cancels++
+        for (id in lastIds) ptrs[id]?.needTap = true
+        ptrs.values.forEach { it.stroke = null }
+    }
+
     private fun tick() {
         if (busy) return
         val (w, hh) = screen()
         val sens = prefs.getFloat("sens", 1.5f)
+        val now = SystemClock.uptimeMillis()
         fun pt(id: String) = ptrs.getOrPut(id) { Ptr() }
         fun place(id: String, fx: Float, fy: Float, want: Boolean) {
             val p = pt(id)
-            p.want = want
+            if (want && !p.want) p.holdUntil = now + MIN_HOLD
+            p.want = want || now < p.holdUntil
             val x = (fx * w).coerceIn(1f, w - 1)
             val y = (fy * hh).coerceIn(1f, hh - 1)
             p.tx = x; p.ty = y
@@ -215,7 +242,6 @@ class InputService : AccessibilityService() {
                         val cx = fx * w; val cy = fy * hh
                         val cr = 0.2f * hh
                         val p = pt("cam")
-                        val now = SystemClock.uptimeMillis()
                         if (camRelease) {
                             p.want = false
                             camRelease = false
@@ -242,14 +268,25 @@ class InputService : AccessibilityService() {
                 }
             }
         } else {
-            ptrs.values.forEach { it.want = false }
+            ptrs.values.forEach { it.want = false; it.holdUntil = 0L }
         }
 
         val b = GestureDescription.Builder()
         var n = 0
-        for (p in ptrs.values) {
+        lastIds.clear()
+        for ((id, p) in ptrs) {
             if (n >= 9) break
             val old = p.stroke
+            if (p.needTap) {
+                p.needTap = false
+                if (!p.want && old == null && (id == "joy" || id == "cam")) {
+                    val tp = Path()
+                    tp.moveTo(p.x, p.y)
+                    b.addStroke(StrokeDescription(tp, 0, 30, false))
+                    n++
+                    continue
+                }
+            }
             if (p.want) {
                 val path = Path()
                 path.moveTo(p.x, p.y)
@@ -259,12 +296,14 @@ class InputService : AccessibilityService() {
                 p.stroke = s
                 p.x = p.tx; p.y = p.ty
                 b.addStroke(s); n++
+                lastIds.add(id)
             } else if (old != null) {
                 val path = Path()
                 path.moveTo(p.x, p.y)
                 b.addStroke(old.continueStroke(path, 0, TICK, false))
                 p.stroke = null
                 n++
+                lastIds.add(id)
             }
         }
         if (n == 0) { busy = false; return }
@@ -275,13 +314,13 @@ class InputService : AccessibilityService() {
                 h.post { tick() }
             }
             override fun onCancelled(g: GestureDescription?) {
-                ptrs.values.forEach { it.stroke = null }
+                onBroken()
                 busy = false
                 h.postDelayed({ tick() }, 20)
             }
         }, null)
         if (!ok) {
-            ptrs.values.forEach { it.stroke = null }
+            onBroken()
             busy = false
         }
     }
